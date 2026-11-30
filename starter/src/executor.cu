@@ -10,6 +10,7 @@
 #include <fstream>
 #include <iostream>
 #include <stdexcept>
+#include <cuda_runtime.h>
 
 #include "kernels.h"
 #include "nlohmann/json.hpp"
@@ -160,11 +161,22 @@ template <typename T>
 void Engine<T>::forward_batch(int b0, int Bc) {
     const uint8_t* img = d_images_ + (size_t)b0 * img_bytes_;
     for (const auto& op : m_.ops) {
+        cudaEvent_t start, stop;
+        cudaEventCreate(&start);
+        cudaEventCreate(&stop);
+        float ms = 0.0f;
         switch (op.type) {
             case OpType::Normalize: {
                 NormParams np;
                 for (int i = 0; i < 3; ++i) { np.mean[i] = op.mean[i]; np.std[i] = op.std[i]; }
+                cudaEventRecord(start);
                 launch_normalize<T>(img, tensor_ptr(op.out, b0), Bc, m_.image_shape[0], m_.image_shape[1], m_.image_shape[2], np);
+                cudaEventRecord(stop);
+                cudaEventSynchronize(stop);
+                cudaEventElapsedTime(&ms, start, stop);
+                printf("normalize Kernel time: %.3f ms\n", ms);
+                cudaEventDestroy(start);
+                cudaEventDestroy(stop);
                 break;
             }
             case OpType::Conv: {
@@ -175,26 +187,63 @@ void Engine<T>::forward_batch(int b0, int Bc) {
                 const T* skip = op.skip.empty() ? nullptr : tensor_ptr(op.skip, b0);
                 T* out = tensor_ptr(op.out, b0);
                 const T* in = tensor_ptr(op.in, b0);
+                cudaEventRecord(start);
                 switch (mode_) {
                     case ConvMode::Direct: launch_conv_direct<T>(p, in, w, bias, skip, out); break;
                     case ConvMode::Im2col: launch_conv_im2col<T>(p, in, w, bias, skip, out, d_scratch_); break;
                 }
+                cudaEventRecord(stop);
+                cudaEventSynchronize(stop);
+                cudaEventElapsedTime(&ms, start, stop);
+                printf("conv Kernel time: %.3f ms\n", ms);
+                cudaEventDestroy(start);
+                cudaEventDestroy(stop);
                 break;
             }
             case OpType::MaxPool: {
                 PoolParams p{Bc, op.in_hw[0], op.in_hw[1], op.c, op.out_hw[0], op.out_hw[1], op.k, op.stride, op.pad};
+                cudaEventRecord(start);
                 launch_maxpool<T>(p, tensor_ptr(op.in, b0), tensor_ptr(op.out, b0));
+                cudaEventRecord(stop);
+                cudaEventSynchronize(stop);
+                cudaEventElapsedTime(&ms, start, stop);
+                printf("maxpool Kernel time: %.3f ms\n", ms);
+                cudaEventDestroy(start);
+                cudaEventDestroy(stop);
                 break;
             }
             case OpType::AvgPool:
+                cudaEventRecord(start);
                 launch_avgpool<T>(Bc, op.in_hw[0] * op.in_hw[1], op.c, tensor_ptr(op.in, b0), tensor_ptr(op.out, b0));
+                cudaEventRecord(stop);
+                cudaEventSynchronize(stop);
+                cudaEventElapsedTime(&ms, start, stop);
+                printf("maxpool Kernel time: %.3f ms\n", ms);
+                cudaEventDestroy(start);
+                cudaEventDestroy(stop);
                 break;
             case OpType::FC:
+                cudaEventRecord(start);
                 launch_fc<T>(Bc, op.cin, op.cout, tensor_ptr(op.in, b0), d_weights_ + op.w_offset, d_weights_ + op.b_offset,
                              logits_ptr(b0));
+                cudaEventRecord(stop);
+                cudaEventSynchronize(stop);
+                cudaEventElapsedTime(&ms, start, stop);
+                printf("fc Kernel time: %.3f ms\n", ms);
+                cudaEventDestroy(start);
+                cudaEventDestroy(stop);
                 break;
             case OpType::TopK:
+                
+                cudaEventRecord(start);
                 launch_topk(Bc, m_.num_classes, op.topk, logits_ptr(b0), top5_ptr(b0));
+                printf("topk Kernel time: %.3f ms\n", ms);
+                cudaEventRecord(stop);
+                cudaEventSynchronize(stop);
+                cudaEventElapsedTime(&ms, start, stop);
+                printf("topk Kernel time: %.3f ms\n", ms);
+                cudaEventDestroy(start);
+                cudaEventDestroy(stop);
                 break;
         }
     }
