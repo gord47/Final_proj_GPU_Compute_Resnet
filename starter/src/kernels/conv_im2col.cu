@@ -263,13 +263,12 @@ __global__ void __launch_bounds__((BM/TM) * (BN/TN)) gemm_impl_conv(
     }
 
 }
-template <typename T>
+template <typename T, int BM, int BN, int BK, int TM, int TN>
 void launch_conv_im2col(const ConvParams& p, const T* in, const T* w, const T* bias, const T* skip, T* out, cudaStream_t st = 0) {
     long long M = (long long)p.B * p.OH * p.OW;
-    constexpr int BM = 128, BN = 128, BK = 16, TM = 8, TN = 8;
     dim3 block((BM / TM) * (BN / TN));
     dim3 grid((unsigned)((M + BM - 1) / BM), (unsigned)((p.K + BN - 1) / BN));
-    switch (p.epi) {
+    switch (p.epi) { 
       case Epi::None:    conv_igemm_kernel<T,BM,BN,BK,TM,TN,Epi::None>   <<<grid,block,0,st>>>(p,in,w,bias,skip,out); break;
       case Epi::Relu:    conv_igemm_kernel<T,BM,BN,BK,TM,TN,Epi::Relu>   <<<grid,block,0,st>>>(p,in,w,bias,skip,out); break;
       case Epi::AddRelu: conv_igemm_kernel<T,BM,BN,BK,TM,TN,Epi::AddRelu><<<grid,block,0,st>>>(p,in,w,bias,skip,out); break;
