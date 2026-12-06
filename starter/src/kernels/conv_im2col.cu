@@ -49,7 +49,6 @@ void launch_conv_im2col(const ConvParams& p, const T* in, const T* w, const T* b
     CUDA_CHECK(cudaGetLastError());
 }
 #else
-/*
 template <typename T>
 __global__ void gemm_tiled_epilogue_kernel(long long M, int N, long long Kdim,
     const T* __restrict__ A,
@@ -127,7 +126,7 @@ void launch_conv_im2col(const ConvParams& p, const T* in, const T* w, const T* b
     LAUNCH(gemm_tiled_epilogue_kernel<T>, grid, block, M, p.K, Kdim, (const T*)scratchA, w, bias, skip, out, p.epi);
     CUDA_CHECK(cudaGetLastError());
 }
-*/
+
 
 template <typename T, int BM, int BN, int BK, int TM, int TN, Epi epi>
 __global__ void __launch_bounds__((BM/TM) * (BN/TN)) gemm_impl_conv(
@@ -141,15 +140,15 @@ __global__ void __launch_bounds__((BM/TM) * (BN/TN)) gemm_impl_conv(
     constexpr int TX = BN / TN, TY = BM / TM, NT = TX * TY; // threads per tile calculation
     constexpr int rowsPerPass = NT / BK; // number of rows processed per pass
     static_assert(NT % BK == 0, "NT must be divisible by BK");
-    static_assert(BM % ROWS_PER_PASS == 0, "BM must be divisible by rowsPerPass");
-    constexpr int A_ITERS = BM / ROWS_PER_PASS; // number of iterations over A
-    constexpr int B_ITERS = BN / ROWS_PER_PASS; // number of iterations over B
+    static_assert(BM % rowsPerPass == 0, "BM must be divisible by rowsPerPass");
+    constexpr int A_ITERS = BM / rowsPerPass; // number of iterations over A
+    constexpr int B_ITERS = BN / rowsPerPass; // number of iterations over B
 
-    __shared___ float As[BK][BM + 1]; // +1 to avoid bank conflicts
-    __shared___ float Bs[BK][BN + 1]; // +1 to avoid bank conflicts
+    __shared__ float As[BK][BM + 1]; // +1 to avoid bank conflicts
+    __shared__ float Bs[BK][BN + 1]; // +1 to avoid bank conflicts
 
     const int tid = threadIdx.x;
-    const in Kg = p.k * p.k * p.C; // K dimension
+    const int Kg = p.k * p.k * p.C; // K dimension
     const int M = p.B * p.OH * p.OW; // M dimension
     const int m0 = blockIdx.x * BM; // starting row of the tile
     const int n0 = blockIdx.y * BN; // starting column of the tile
@@ -158,7 +157,7 @@ __global__ void __launch_bounds__((BM/TM) * (BN/TN)) gemm_impl_conv(
     const int r1 = tid / BK; // row index for this thread
 
     long long a_base[A_ITERS];
-    int a_iy[A_ITERS], a_ix[A_ITERS]
+    int a_iy[A_ITERS], a_ix[A_ITERS];
     #pragma unroll
     for (int i = 0; i < A_ITERS; ++i) {
         int m = m0 + r1 + i * rowsPerPass;
@@ -167,13 +166,10 @@ __global__ void __launch_bounds__((BM/TM) * (BN/TN)) gemm_impl_conv(
             int oy = t % p.OH, b = t / p.OH;
             a_iy[i] = oy * p.s - p.p;
             a_ix[i] = ox * p.s - p.p;
-            a_base[i] = (long long)b * p.H * p.W p.C;
+            a_base[i] = (long long)b * p.H * p.W * p.C;
         } else {
-            a_iy[r] = -(1 << 29); a_ix[r] = 0; a_base[r] = 0; //out of bound setting
+            a_iy[i] = -(1 << 29); a_ix[i] = 0; a_base[i] = 0; //out of bound setting
         }
-        a_base[i] = m * Kg;
-        a_iy[i] = (m / p.OW) % p.OH;
-        a_ix[i] = m % p.OW;
     }
 
     int ci = k1 % p.C;
@@ -196,17 +192,17 @@ __global__ void __launch_bounds__((BM/TM) * (BN/TN)) gemm_impl_conv(
         #pragma unroll
         for (int r = 0; r < A_ITERS; ++r) {
             int iy = a_iy[r] + kh, ix = a_ix[r] + kw;
-            if (iy >= 0 && iy < p.H && ix >= 0 && ix < p.W && kValid) {
-                As[k1][r1 + r * rowsPerPass] = to_f32(in[a_base[r] + ((long long)iy * p.W + ix) * p.C + ci]);
-            } else {
-                As[k1][r1 + r * rowsPerPass] = 0.0f;
+            float val = 0.0f;
+            if (kValid && (unsigned)iy < (unsigned)p.H && (unsigned)ix < (unsigned)p.W) {
+                v = to_f32(in[a_base[r] + ((long long)iy * p.W + ix) * p.C + ci]);
             }
+            As[k1][r1 + r * rowsPerPass] = v;
         }
         #pragma unroll
         for (int r = 0; r < B_ITERS; ++r) {
-            int n = n0 + tc + r * rowsPerPass;
+            int n = n0 + r1 + r * rowsPerPass;
             if (n < p.K && kValid) {
-                Bs[k1][tc + r * rowsPerPass] = to_f32(w[((long long)n * Kg) + k0 + k1]);
+                Bs[k1][r1 + r * rowsPerPass] = to_f32(w[(long long)n * Kg + k0 + k1]);
             } else {
                 Bs[k1][tc + r * rowsPerPass] = 0.0f;
             }
@@ -218,11 +214,11 @@ __global__ void __launch_bounds__((BM/TM) * (BN/TN)) gemm_impl_conv(
             float a[TM], b[TN];
             #pragma unroll
             for (int i = 0; i < TM; ++i) {
-                a[i] = As[k][r1 + i * rowsPerPass];
+                a[i] = As[k][tr + i * TY];
             }
             #pragma unroll
             for (int j = 0; j < TN; ++j) {
-                b[j] = Bs[k][tc + j * rowsPerPass];
+                b[j] = Bs[k][tc + j * TX];
             }
             #pragma unroll
             for (int i = 0; i < TM; ++i) {
@@ -240,45 +236,55 @@ __global__ void __launch_bounds__((BM/TM) * (BN/TN)) gemm_impl_conv(
             kw += 1;
             if (kw >= p.k) {
                 kw = 0;
-                kh++;
+                ++kh;
             }
         }
     }
 
     #pragma unroll
-    for (int i = 0; i < TN; ++i) {
-        int n = n0 + tc + i * TX;
+    for (int j = 0; j < TN; ++j) {
+        int n = n0 + tc + j * TX;
         if(n >= p.K) continue;
         float bias_val = to_f32(bias[n]);
         #pragma unroll
-        for (int j = 0; j < TM; ++j) {
-            int m = m0 + tr + j * TY;
+        for (int i = 0; i < TM; ++i) {
+            int m = m0 + tr + i * TY;
             if(m >= M) continue;
             long long out_idx = m * (long long)p.K + n;
-            float val = acc[j][i] + bias_val;
-            if constexpr (EPI == Epi::AddRelu) v += to_f32(skip[out_idx]);
-            if constexpr (EPI != Epi::None)    v = fmaxf(v, 0.f);
+            float val = acc[i][j] + bias_val;
+            if constexpr (epi == Epi::AddRelu) val += to_f32(skip[out_idx]);
+            if constexpr (epi != Epi::None)    val = fmaxf(val, 0.f);
             out[out_idx] = from_f32<T>(val);
         }
     }
 
 }
 template <typename T, int BM, int BN, int BK, int TM, int TN>
-void launch_conv_im2col(const ConvParams& p, const T* in, const T* w, const T* bias, const T* skip, T* out, cudaStream_t st = 0) {
+void launch_conv_im2col_impl(const ConvParams& p, const T* in, const T* w, const T* bias, const T* skip, T* out) {
     long long M = (long long)p.B * p.OH * p.OW;
     dim3 block((BM / TM) * (BN / TN));
     dim3 grid((unsigned)((M + BM - 1) / BM), (unsigned)((p.K + BN - 1) / BN));
     switch (p.epi) { 
-      case Epi::None:    conv_igemm_kernel<T,BM,BN,BK,TM,TN,Epi::None>   <<<grid,block,0,st>>>(p,in,w,bias,skip,out); break;
-      case Epi::Relu:    conv_igemm_kernel<T,BM,BN,BK,TM,TN,Epi::Relu>   <<<grid,block,0,st>>>(p,in,w,bias,skip,out); break;
-      case Epi::AddRelu: conv_igemm_kernel<T,BM,BN,BK,TM,TN,Epi::AddRelu><<<grid,block,0,st>>>(p,in,w,bias,skip,out); break;
+      case Epi::None:    gemm_impl_conv<T,BM,BN,BK,TM,TN,Epi::None>   <<<grid,block,0>>>(p,in,w,bias,skip,out); break;
+      case Epi::Relu:    gemm_impl_conv<T,BM,BN,BK,TM,TN,Epi::Relu>   <<<grid,block,0>>>(p,in,w,bias,skip,out); break;
+      case Epi::AddRelu: gemm_impl_conv<T,BM,BN,BK,TM,TN,Epi::AddRelu><<<grid,block,0>>>(p,in,w,bias,skip,out); break;
     }
     CUDA_CHECK(cudaGetLastError());
 }
+
+template <typename T>
+void launch_conv_igemm(const ConvParams& p, const T* in, const T* w, const T* bias,
+                       const T* skip, T* out) {
+    long long M = (long long)p.B * p.OH * p.OW;
+    if (M >= 8192 && p.K >= 128) launch_cfg<T, 128, 128, 16, 8, 8>(p, in, w, bias, skip, out);
+    else if (p.K <= 64) launch_cfg<T, 128,  64, 16, 8, 4>(p, in, w, bias, skip, out);
+    else launch_cfg<T,  64,  64, 16, 4, 4>(p, in, w, bias, skip, out);
+}
 #endif
 
-//template void launch_conv_im2col<float>(const ConvParams&, const float*, const float*, const float*, const float*, float*, float*);
-template void launch_conv_im2col<float>(const ConvParams&, const float*, const float*, const float*, const float*, float*, cudaStream_t);
+template void launch_conv_im2col<float>(const ConvParams&, const float*, const float*, const float*, const float*, float*, float*);
+template void launch_conv_igemm<float>(const ConvParams&, const float*, const float*, const float*, const float*, float*);
 #ifdef ENABLE_FP16
-template void launch_conv_im2col<half>(const ConvParams&, const half*, const half*, const half*, const half*, half*, cudaStream_t);
+template void launch_conv_im2col<half>(const ConvParams&, const half*, const half*, const half*, const half*, half*, half*);
+template void launch_conv_igemm<half>(const ConvParams&, const half*, const half*, const half*, const half*, half*);
 #endif

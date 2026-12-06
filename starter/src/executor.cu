@@ -178,7 +178,7 @@ void Engine<T>::forward_batch(int b0, int Bc) {
                 constexpr int BM = 128, BN = 128, BK = 16, TM = 8, TN = 8;
                 switch (mode_) {
                     case ConvMode::Direct: launch_conv_direct<T>(p, in, w, bias, skip, out); break;
-                    case ConvMode::Im2col: launch_conv_im2col<T, BM, BN, BK, TM, TN>(p, in, w, bias, skip, out, stream_); break;
+                    case ConvMode::Im2col: launch_conv_igemm<T>(p, in, w, bias, skip, out); break;
                 }
                 break;
             }
