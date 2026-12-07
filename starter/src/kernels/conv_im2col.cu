@@ -128,142 +128,92 @@ void launch_conv_im2col(const ConvParams& p, const T* in, const T* w, const T* b
 }
 #endif
 
-template <typename T, int BM, int BN, int BK, int TM, int TN, Epi epi>
-__global__ void __launch_bounds__((BM/TM) * (BN/TN)) gemm_impl_conv(
-    ConvParams p,
-    const T* __restrict__ in,
-    const T* __restrict__ w,
-    const T* __restrict__ bias,
-    const T* skip,
-    T* out)
+template <typename T, int TILE, Epi epi>
+__global__ void __launch_bounds__(TILE * TILE)
+conv_igemm_kernel(ConvParams p,
+                  const T* __restrict__ in,
+                  const T* __restrict__ w,      // [K][k*k*C]
+                  const T* __restrict__ bias,
+                  const T* skip,                // not restrict: may alias out
+                  T* out)
 {
-    constexpr int TX = BN / TN, TY = BM / TM, NT = TX * TY; // threads per tile calculation
-    constexpr int rowsPerPass = NT / BK; // number of rows processed per pass
-    static_assert(NT % BK == 0, "NT must be divisible by BK");
-    static_assert(BM % rowsPerPass == 0, "BM must be divisible by rowsPerPass");
-    static_assert(BM % rowsPerPass == 0 && BN % rowsPerPass == 0, "tile not divisible by rowsPerPass");
-    constexpr int A_ITERS = BM / rowsPerPass; // number of iterations over A
-    constexpr int B_ITERS = BN / rowsPerPass; // number of iterations over B
+    // +1 padding keeps tileW[tx][kk] reads conflict-free
+    __shared__ float tileA[TILE][TILE + 1];
+    __shared__ float tileW[TILE][TILE + 1];
 
-    __shared__ float As[BK][BM + 1]; // +1 to avoid bank conflicts
-    __shared__ float Bs[BK][BN + 1]; // +1 to avoid bank conflicts
+    const int tx = threadIdx.x;
+    const int ty = threadIdx.y;
+    const int Kg = p.k * p.k * p.C;
+    const int M  = p.B * p.OH * p.OW;
 
-    const int tid = threadIdx.x;
-    const int Kg = p.k * p.k * p.C; // K dimension
-    const int M = p.B * p.OH * p.OW; // M dimension
-    const int m0 = blockIdx.x * BM; // starting row of the tile
-    const int n0 = blockIdx.y * BN; // starting column of the tile
+    const int m = blockIdx.x * TILE + ty;       // this thread's output pixel (also its A-tile row)
+    const int n = blockIdx.y * TILE + tx;       // this thread's output channel
 
-    const int k1 = tid % BK; // K index for this thread
-    const int r1 = tid / BK; // row index for this thread
-
-    long long a_base[A_ITERS];
-    int a_iy[A_ITERS], a_ix[A_ITERS];
-    #pragma unroll
-    for (int i = 0; i < A_ITERS; ++i) {
-        int m = m0 + r1 + i * rowsPerPass;
-        if (m < M) {
-            int ox = m % p.OW, t = m / p.OW;
-            int oy = t % p.OH, b = t / p.OH;
-            a_iy[i] = oy * p.s - p.p;
-            a_ix[i] = ox * p.s - p.p;
-            a_base[i] = (long long)b * p.H * p.W * p.C;
-        } else {
-            a_iy[i] = -(1 << 29); a_ix[i] = 0; a_base[i] = 0; //out of bound setting
-        }
+    // ---- row part of the gather: computed once ----
+    int iy0 = -(1 << 29), ix0 = 0;              // sentinel: always out of bounds when m >= M
+    long long base = 0;
+    if (m < M) {
+        const int ox = m % p.OW, t = m / p.OW;
+        const int oy = t % p.OH, b = t / p.OH;
+        iy0  = oy * p.s - p.p;
+        ix0  = ox * p.s - p.p;
+        base = (long long)b * p.H * p.W * p.C;
     }
 
-    int ci = k1 % p.C;
-    int kw = (k1 / p.C) % p.k;
-    int kh = k1 / (p.C * p.k);
+    // ---- column part: (kh, kw, ci) for kk = tx, advanced by TILE each step ----
+    int ci = tx % p.C;
+    int kw = (tx / p.C) % p.k;
+    int kh = tx / (p.C * p.k);
 
-    const int tr = tid / TX, tc = tid % TX;
-    float acc[TM][TN];
-    // initialize accumulators to zero
-    #pragma unroll
-    for (int i = 0; i < TM; ++i) {
-        #pragma unroll
-        for (int j = 0; j < TN; ++j) {
-            acc[i][j] = 0.0f;
-        }
-    }
-    for (int k0 = 0; k0 < Kg; k0 += BK) {
-        const bool kValid = (k0 + k1) < Kg;
+    // W tile row loaded by this thread
+    const int w_row = blockIdx.y * TILE + ty;
 
-        #pragma unroll
-        for (int r = 0; r < A_ITERS; ++r) {
-            int iy = a_iy[r] + kh, ix = a_ix[r] + kw;
-            float val = 0.0f;
-            if (kValid && (unsigned)iy < (unsigned)p.H && (unsigned)ix < (unsigned)p.W) {
-                val = to_f32(in[a_base[r] + ((long long)iy * p.W + ix) * p.C + ci]);
-            }
-            As[k1][r1 + r * rowsPerPass] = val;
-        }
-        #pragma unroll
-        for (int r = 0; r < B_ITERS; ++r) {
-            int n = n0 + r1 + r * rowsPerPass;
-            Bs[k1][r1 + r * rowsPerPass] = (n < p.K && kValid) ? to_f32(w[(long long)n * Kg + k0 + k1]) : 0.0f;
-        }
+    float acc = 0.0f;
 
-        __syncthreads();
-        #pragma unroll
-        for (int k = 0; k < BK; ++k) {
-            float a[TM], b[TN];
-            #pragma unroll
-            for (int i = 0; i < TM; ++i) {
-                a[i] = As[k][tr + i * TY];
-            }
-            #pragma unroll
-            for (int j = 0; j < TN; ++j) {
-                b[j] = Bs[k][tc + j * TX];
-            }
-            #pragma unroll
-            for (int i = 0; i < TM; ++i) {
-                #pragma unroll
-                for (int j = 0; j < TN; ++j) {
-                    acc[i][j] = fmaf(a[i], b[j], acc[i][j]);
-                }
-            }
-        }
+    for (int k0 = 0; k0 < Kg; k0 += TILE) {
+        const bool kValid = (k0 + tx) < Kg;
+
+        // A tile: implicit im2col gather (coalesced along ci)
+        const int iy = iy0 + kh, ix = ix0 + kw;
+        float a = 0.0f;
+        if (kValid && (unsigned)iy < (unsigned)p.H && (unsigned)ix < (unsigned)p.W)
+            a = to_f32(in[base + ((long long)iy * p.W + ix) * p.C + ci]);
+        tileA[ty][tx] = a;
+
+        // W tile: dense, coalesced along kk
+        tileW[ty][tx] = (kValid && w_row < p.K)
+                            ? to_f32(w[(long long)w_row * Kg + k0 + tx]) : 0.0f;
         __syncthreads();
 
-        ci += BK;
-        while (ci >= p.C) {
-            ci -= p.C;
-            kw += 1;
-            if (kw >= p.k) {
-                kw = 0;
-                ++kh;
-            }
-        }
+        #pragma unroll
+        for (int kk = 0; kk < TILE; ++kk)
+            acc += tileA[ty][kk] * tileW[tx][kk];
+        __syncthreads();
+
+        // advance (kh, kw, ci) by TILE
+        ci += TILE;
+        while (ci >= p.C) { ci -= p.C; if (++kw == p.k) { kw = 0; ++kh; } }
     }
 
-    #pragma unroll
-    for (int j = 0; j < TN; ++j) {
-        int n = n0 + tc + j * TX;
-        if(n >= p.K) continue;
-        float bias_val = to_f32(bias[n]);
-        #pragma unroll
-        for (int i = 0; i < TM; ++i) {
-            int m = m0 + tr + i * TY;
-            if(m >= M) continue;
-            long long out_idx = m * (long long)p.K + n;
-            float val = acc[i][j] + bias_val;
-            if constexpr (epi == Epi::AddRelu) val += to_f32(skip[out_idx]);
-            if constexpr (epi != Epi::None)    val = fmaxf(val, 0.f);
-            out[out_idx] = from_f32<T>(val);
-        }
+    // ---- fused epilogue: bias + (skip) + (ReLU) ----
+    if (m < M && n < p.K) {
+        const long long idx = (long long)m * p.K + n;
+        float v = acc + to_f32(bias[n]);
+        if constexpr (epi == Epi::AddRelu) v += to_f32(skip[idx]);
+        if constexpr (epi != Epi::None)    v = fmaxf(v, 0.0f);
+        out[idx] = from_f32<T>(v);
     }
 }
-template <typename T, int BM, int BN, int BK, int TM, int TN>
-void launch_conv_im2col_impl(const ConvParams& p, const T* in, const T* w, const T* bias, const T* skip, T* out) {
-    long long M = (long long)p.B * p.OH * p.OW;
-    dim3 block((BM / TM) * (BN / TN));
-    dim3 grid((unsigned)((M + BM - 1) / BM), (unsigned)((p.K + BN - 1) / BN));
-    switch (p.epi) { 
-      case Epi::None:    gemm_impl_conv<T,BM,BN,BK,TM,TN,Epi::None>   <<<grid,block,0>>>(p,in,w,bias,skip,out); break;
-      case Epi::Relu:    gemm_impl_conv<T,BM,BN,BK,TM,TN,Epi::Relu>   <<<grid,block,0>>>(p,in,w,bias,skip,out); break;
-      case Epi::AddRelu: gemm_impl_conv<T,BM,BN,BK,TM,TN,Epi::AddRelu><<<grid,block,0>>>(p,in,w,bias,skip,out); break;
+
+template <typename T, int TILE>
+static void launch_conv_im2col_impl(const ConvParams& p, const T* in, const T* w, const T* bias, const T* skip, T* out) {
+    const long long M = (long long)p.B * p.OH * p.OW;
+    dim3 block(TILE, TILE);
+    dim3 grid((unsigned)((M + TILE - 1) / TILE), (unsigned)((p.K + TILE - 1) / TILE));
+    switch (p.epi) {
+      case Epi::None:    conv_igemm_kernel<T, TILE, Epi::None>   <<<grid, block>>>(p, in, w, bias, skip, out); break;
+      case Epi::Relu:    conv_igemm_kernel<T, TILE, Epi::Relu>   <<<grid, block>>>(p, in, w, bias, skip, out); break;
+      case Epi::AddRelu: conv_igemm_kernel<T, TILE, Epi::AddRelu><<<grid, block>>>(p, in, w, bias, skip, out); break;
     }
     CUDA_CHECK(cudaGetLastError());
 }
@@ -272,9 +222,11 @@ template <typename T>
 void launch_conv_igemm(const ConvParams& p, const T* in, const T* w, const T* bias,
                        const T* skip, T* out) {
     long long M = (long long)p.B * p.OH * p.OW;
-    if (M >= 8192 && p.K >= 128) launch_conv_im2col_impl<T, 128, 128, 16, 8, 8>(p, in, w, bias, skip, out);
-    else if (p.K <= 64) launch_conv_im2col_impl<T, 128,  64, 16, 8, 4>(p, in, w, bias, skip, out);
-    else launch_conv_im2col_impl<T,  64,  64, 16, 4, 4>(p, in, w, bias, skip, out);
+    if (M >= 4096 && p.K >= 64){
+        launch_conv_im2col_impl<T, 32>(p, in, w, bias, skip, out);
+    } else {
+        launch_conv_im2col_impl<T, 16>(p, in, w, bias, skip, out);
+    }
 }
 
 template void launch_conv_im2col<float>(const ConvParams&, const float*, const float*, const float*, const float*, float*, float*);
