@@ -272,9 +272,9 @@ template <typename T>
 void launch_conv_igemm(const ConvParams& p, const T* in, const T* w, const T* bias,
                        const T* skip, T* out) {
     long long M = (long long)p.B * p.OH * p.OW;
-    if (M >= 8192 && p.K >= 128) launch_cfg<T, 128, 128, 16, 8, 8>(p, in, w, bias, skip, out);
-    else if (p.K <= 64) launch_cfg<T, 128,  64, 16, 8, 4>(p, in, w, bias, skip, out);
-    else launch_cfg<T,  64,  64, 16, 4, 4>(p, in, w, bias, skip, out);
+    if (M >= 8192 && p.K >= 128) launch_conv_im2col_impl<T, 128, 128, 16, 8, 8>(p, in, w, bias, skip, out);
+    else if (p.K <= 64) launch_conv_im2col_impl<T, 128,  64, 16, 8, 4>(p, in, w, bias, skip, out);
+    else launch_conv_im2col_impl<T,  64,  64, 16, 4, 4>(p, in, w, bias, skip, out);
 }
 
 template void launch_conv_im2col<float>(const ConvParams&, const float*, const float*, const float*, const float*, float*, float*);
