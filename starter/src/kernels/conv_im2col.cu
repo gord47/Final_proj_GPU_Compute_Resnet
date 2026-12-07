@@ -126,7 +126,7 @@ void launch_conv_im2col(const ConvParams& p, const T* in, const T* w, const T* b
     LAUNCH(gemm_tiled_epilogue_kernel<T>, grid, block, M, p.K, Kdim, (const T*)scratchA, w, bias, skip, out, p.epi);
     CUDA_CHECK(cudaGetLastError());
 }
-
+#endif
 
 template <typename T, int BM, int BN, int BK, int TM, int TN, Epi epi>
 __global__ void __launch_bounds__((BM/TM) * (BN/TN)) gemm_impl_conv(
@@ -141,6 +141,7 @@ __global__ void __launch_bounds__((BM/TM) * (BN/TN)) gemm_impl_conv(
     constexpr int rowsPerPass = NT / BK; // number of rows processed per pass
     static_assert(NT % BK == 0, "NT must be divisible by BK");
     static_assert(BM % rowsPerPass == 0, "BM must be divisible by rowsPerPass");
+    static_assert(BM % rowsPerPass == 0 && BN % rowsPerPass == 0, "tile not divisible by rowsPerPass");
     constexpr int A_ITERS = BM / rowsPerPass; // number of iterations over A
     constexpr int B_ITERS = BN / rowsPerPass; // number of iterations over B
 
@@ -194,18 +195,14 @@ __global__ void __launch_bounds__((BM/TM) * (BN/TN)) gemm_impl_conv(
             int iy = a_iy[r] + kh, ix = a_ix[r] + kw;
             float val = 0.0f;
             if (kValid && (unsigned)iy < (unsigned)p.H && (unsigned)ix < (unsigned)p.W) {
-                v = to_f32(in[a_base[r] + ((long long)iy * p.W + ix) * p.C + ci]);
+                val = to_f32(in[a_base[r] + ((long long)iy * p.W + ix) * p.C + ci]);
             }
-            As[k1][r1 + r * rowsPerPass] = v;
+            As[k1][r1 + r * rowsPerPass] = val;
         }
         #pragma unroll
         for (int r = 0; r < B_ITERS; ++r) {
             int n = n0 + r1 + r * rowsPerPass;
-            if (n < p.K && kValid) {
-                Bs[k1][r1 + r * rowsPerPass] = to_f32(w[(long long)n * Kg + k0 + k1]);
-            } else {
-                Bs[k1][tc + r * rowsPerPass] = 0.0f;
-            }
+            Bs[k1][r1 + r * rowsPerPass] = (n < p.K && kValid) ? to_f32(w[(long long)n * Kg + k0 + k1]) : 0.0f;
         }
 
         __syncthreads();
@@ -257,7 +254,6 @@ __global__ void __launch_bounds__((BM/TM) * (BN/TN)) gemm_impl_conv(
             out[out_idx] = from_f32<T>(val);
         }
     }
-
 }
 template <typename T, int BM, int BN, int BK, int TM, int TN>
 void launch_conv_im2col_impl(const ConvParams& p, const T* in, const T* w, const T* bias, const T* skip, T* out) {
@@ -280,7 +276,6 @@ void launch_conv_igemm(const ConvParams& p, const T* in, const T* w, const T* bi
     else if (p.K <= 64) launch_cfg<T, 128,  64, 16, 8, 4>(p, in, w, bias, skip, out);
     else launch_cfg<T,  64,  64, 16, 4, 4>(p, in, w, bias, skip, out);
 }
-#endif
 
 template void launch_conv_im2col<float>(const ConvParams&, const float*, const float*, const float*, const float*, float*, float*);
 template void launch_conv_igemm<float>(const ConvParams&, const float*, const float*, const float*, const float*, float*);
