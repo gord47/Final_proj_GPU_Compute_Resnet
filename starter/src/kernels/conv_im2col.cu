@@ -138,8 +138,9 @@ conv_igemm_kernel(ConvParams p,
                   T* out)
 {
     // +1 padding keeps tileW[tx][kk] reads conflict-free
-    __shared__ float tileA[TILE][TILE + 1];
-    __shared__ float tileW[TILE][TILE + 1];
+    constexpr int W_SHIFT = TILE + 4;
+    __shared__ float tileA[TILE][TILE];
+    __shared__ float tileW[TILE][TILE + W_SHIFT];
 
     const int tx = threadIdx.x;
     const int ty = threadIdx.y;
@@ -186,8 +187,14 @@ conv_igemm_kernel(ConvParams p,
         __syncthreads();
 
         #pragma unroll
-        for (int kk = 0; kk < TILE; ++kk)
-            acc += tileA[ty][kk] * tileW[tx][kk];
+        for (int kk = 0; kk < TILE; kk+=4) {
+            const float4 a4 = *reinterpret_cast<const float4*>(&tileA[ty][kk]);
+            const float4 w4 = *reinterpret_cast<const float4*>(&tileW[tx][kk]);
+            acc = fmaf(a4.x, w4.x, acc);
+            acc = fmaf(a4.y, w4.y, acc);
+            acc = fmaf(a4.z, w4.z, acc);
+            acc = fmaf(a4.w, w4.w, acc);
+        }
         __syncthreads();
 
         // advance (kh, kw, ci) by TILE
