@@ -36,6 +36,40 @@ __global__ void avgpool_kernel(int B, int HW, int C, const T* __restrict__ in, T
     out[i] = from_f32<T>(acc / (float)HW);
 }
 
+#define TX 32
+#define TY 8
+template <typename T>
+__global__ void avgpool_kernel_smem(int B, int HW, int C, const T* __restrict__ in, T* __restrict__ out){
+    __shared__ float smem[TY][TX + 1];
+    const int i = blockIdx.x * TX + threadIdx.x;
+    const int b = blockIdx.y;
+    float acc = 0.0f;
+    if (i < C){
+        int hw = threadIdx.y;
+        const T* base = in + (size_t)b * HW * C + i;
+        for(; hw + 3 * TY < HW; hw += 4*TY){
+            float v0 = to_f32(base[(size_t)(hw) * C]);
+            float v1 = to_f32(base[(size_t)(hw + TY) * C]);
+            float v2 = to_f32(base[(size_t)(hw + 2 * TY) * C]);
+            float v3 = to_f32(base[(size_t)(hw + 3 * TY) * C]);
+            acc += (v0 + v1) + (v2 + v3);
+        }
+        for (; hw < HW; hw += TY){
+            acc += to_f32(base[(size_t)hw * C]);
+        }
+    }
+    smem[threadIdx.y][threadIdx.x] = acc;
+    __syncthreads();
+    if (threadIdx.y == 0 && i < C) {
+        float s = 0.0f;
+        #pragma unroll
+        for(int y = 0; y < TY; ++y) {
+            s += smem[y][threadIdx.x];
+        }
+        out[(size_t)b * C + i] = from_f32<T>(s / (float)HW);
+    }
+}
+
 template <typename T>
 void launch_maxpool(const PoolParams& p, const T* in, T* out) {
     long long n = (long long)p.B * p.OH * p.OW * p.C;
@@ -44,7 +78,10 @@ void launch_maxpool(const PoolParams& p, const T* in, T* out) {
 }
 template <typename T>
 void launch_avgpool(int B, int HW, int C, const T* in, T* out) {
-    LAUNCH(avgpool_kernel<T>, grid1d((long long)B * C), dim3(kDefaultBlock), B, HW, C, in, out);
+    dim3 block(TX, TY);
+    dim3 grid((C + TX -1) / TX, B);
+    LAUNCH(avgpool_kernel_smem<T>, grid, block, B, HW, C, in, out);
+    //LAUNCH(avgpool_kernel<T>, grid1d((long long)B * C), dim3(kDefaultBlock), B, HW, C, in, out);
     CUDA_CHECK(cudaGetLastError());
 }
 
