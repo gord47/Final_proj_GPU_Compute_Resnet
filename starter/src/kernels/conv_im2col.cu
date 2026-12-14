@@ -3,8 +3,8 @@
 //   Tier 1 (TIER1_IM2COL): explicit im2col buffer A[M][Kdim] (M = B*OH*OW, Kdim = k*k*C, order (kh,kw,ci)) + SMEM-tiled GEMM
 //                          against W[N][Kdim] (the weight blob as stored, [co][kh][kw][ci]).
 //   Tier 2 (TIER2_IGEMM) : implicit GEMM: the A tile is gathered straight from the input, one output per thread.
-//   Tier 3 (default)     : the Tier 2 kernel + register tiling (R x R outputs per thread), optional float4 global
-//                          loads (used when C % 4 == 0 and the pointers are 16-byte aligned).
+//   Tier 3 (default)     : the Tier 2 kernel + register tiling (4 x 4 outputs per thread) + float4 global loads
+//                          + conflict-free shared stores. Changes are marked [T3-1] .. [T3-3] in the kernel.
 //
 // Tier 2 and Tier 3 share the names conv_igemm_kernel / launch_conv_igemm. Define TIER2_IGEMM to build the Tier 2
 // version instead of Tier 3. Define TIER1_IM2COL to build Tier 1 (and point the dispatch in executor.cu at
@@ -148,13 +148,13 @@ template void launch_conv_im2col<half>(const ConvParams&, const half*, const hal
 #ifdef TIER2_IGEMM
 // ---------------------------------------------------- Tier 2 ----------------------------------------------------
 template <typename T, int TILE, Epi epi>
-__global__ void __launch_bounds__(TILE * TILE)
+__global__ void __launch_bounds__(TILE* TILE)
 conv_igemm_kernel(ConvParams p,
-                  const T* __restrict__ in,
-                  const T* __restrict__ w,      // [K][k*k*C]
-                  const T* __restrict__ bias,
-                  const T* skip,                // not restrict: may alias out
-                  T* out)
+    const T* __restrict__ in,
+    const T* __restrict__ w,      // [K][k*k*C]
+    const T* __restrict__ bias,
+    const T* skip,                // not restrict: may alias out
+    T* out)
 {
     // +1 padding keeps tileW[tx][kk] reads conflict-free
     constexpr int W_SHIFT = TILE + 4;
@@ -164,7 +164,7 @@ conv_igemm_kernel(ConvParams p,
     const int tx = threadIdx.x;
     const int ty = threadIdx.y;
     const int Kg = p.k * p.k * p.C;
-    const int M  = p.B * p.OH * p.OW;
+    const int M = p.B * p.OH * p.OW;
 
     const int m = blockIdx.x * TILE + ty;       // this thread's output pixel (also its A-tile row)
     const int n = blockIdx.y * TILE + tx;       // this thread's output channel
@@ -175,8 +175,8 @@ conv_igemm_kernel(ConvParams p,
     if (m < M) {
         const int ox = m % p.OW, t = m / p.OW;
         const int oy = t % p.OH, b = t / p.OH;
-        iy0  = oy * p.s - p.p;
-        ix0  = ox * p.s - p.p;
+        iy0 = oy * p.s - p.p;
+        ix0 = ox * p.s - p.p;
         base = (long long)b * p.H * p.W * p.C;
     }
 
@@ -202,10 +202,10 @@ conv_igemm_kernel(ConvParams p,
 
         // W tile: dense, coalesced along kk
         tileW[ty][tx] = (kValid && w_row < p.K)
-                            ? to_f32(w[(long long)w_row * Kg + k0 + tx]) : 0.0f;
+            ? to_f32(w[(long long)w_row * Kg + k0 + tx]) : 0.0f;
         __syncthreads();
 
-        #pragma unroll
+#pragma unroll
         for (int kk = 0; kk < TILE; kk += 4) {
             const float4 a4 = *reinterpret_cast<const float4*>(&tileA[ty][kk]);
             const float4 w4 = *reinterpret_cast<const float4*>(&tileW[tx][kk]);
@@ -237,9 +237,9 @@ static void launch_conv_igemm_impl(const ConvParams& p, const T* in, const T* w,
     dim3 block(TILE, TILE);
     dim3 grid((unsigned)((M + TILE - 1) / TILE), (unsigned)((p.K + TILE - 1) / TILE));
     switch (p.epi) {
-      case Epi::None:    conv_igemm_kernel<T, TILE, Epi::None>   <<<grid, block>>>(p, in, w, bias, skip, out); break;
-      case Epi::Relu:    conv_igemm_kernel<T, TILE, Epi::Relu>   <<<grid, block>>>(p, in, w, bias, skip, out); break;
-      case Epi::AddRelu: conv_igemm_kernel<T, TILE, Epi::AddRelu><<<grid, block>>>(p, in, w, bias, skip, out); break;
+    case Epi::None:    conv_igemm_kernel<T, TILE, Epi::None> << <grid, block >> > (p, in, w, bias, skip, out); break;
+    case Epi::Relu:    conv_igemm_kernel<T, TILE, Epi::Relu> << <grid, block >> > (p, in, w, bias, skip, out); break;
+    case Epi::AddRelu: conv_igemm_kernel<T, TILE, Epi::AddRelu> << <grid, block >> > (p, in, w, bias, skip, out); break;
     }
     CUDA_CHECK(cudaGetLastError());
 }
@@ -253,134 +253,120 @@ void launch_conv_igemm(const ConvParams& p, const T* in, const T* w, const T* bi
 
 #else
 // ---------------------------------------------------- Tier 3 ----------------------------------------------------
-// The Tier 2 kernel with register tiling: every thread computes R x R outputs, so a block of TILE x TILE threads
-// computes a (TILE*R) x (TILE*R) piece of the output.
+// This is the Tier 2 kernel plus three changes. Search for [T3-1], [T3-2], [T3-3] to see each one.
 //
-// Two ways to load the tiles from global memory (template flag VEC, chosen on the host):
-//   VEC = false: each thread loads ONE float per tile row, tx = k column.            Works for any C.
-//   VEC = true : each thread loads FOUR consecutive k values (one float4) of one tile row.
-//                Needs C % 4 == 0 (so the 4 values are 4 consecutive channels of one pixel), fp32 data, and
-//                16-byte aligned `in` and `w`.  The stem (C = 3) can not use it.
-template <typename T, int TILE, bool VEC, Epi epi>
-__global__ void __launch_bounds__(TILE * TILE)
+//   [T3-1] Register tiling / thread coarsening: every thread computes R x R = 4 x 4 outputs (T2: 1 output), so a block
+//          of 16 x 16 threads computes a 64 x 64 piece of the output. Each value read from shared memory is used 4 times.
+//   [T3-2] float4 global loads: a thread loads 4 consecutive k values at once (one 16-byte load). This needs
+//          C % 4 == 0 (4 consecutive k = 4 channels of one pixel), fp32 and 16-byte aligned pointers, so the stem
+//          (C = 3) uses 4 ordinary loads instead (VEC = false). Everything else in the kernel is the same for both.
+//   [T3-3] Shared-memory stores without bank conflicts: which tile row a thread loads is chosen so that two rows
+//          written at the same time are 4 rows apart (4 rows * 20 floats = 80 words -> banks 16 apart).
+template <typename T, bool VEC, Epi epi>
+__global__ void __launch_bounds__(256)
 conv_igemm_kernel(ConvParams p,
-                  const T* __restrict__ in,
-                  const T* __restrict__ w,      // [K][k*k*C]
-                  const T* __restrict__ bias,
-                  const T* skip,                // not restrict: may alias out
-                  T* out)
+    const T* __restrict__ in,
+    const T* __restrict__ w,      // [K][k*k*C]
+    const T* __restrict__ bias,
+    const T* skip,                // not restrict: may alias out
+    T* out)
 {
-    constexpr int R = 4; // every thread computes R x R outputs
-    constexpr int BLK = TILE * R; // block tile is BLK x BLK outputs
-    constexpr int LD = TILE + 4; // padded row length of the shared tiles
-    constexpr int THREADS = TILE * TILE;
-    constexpr int VPR = TILE / 4; // float4 groups per tile row (VEC only)
-    constexpr int LROWS = VEC ? THREADS / VPR : TILE; // tile rows loaded per pass
-    constexpr int PASSES = (BLK + LROWS - 1) / LROWS; // load passes per tile
-    static_assert(TILE % 4 == 0, "TILE must be a multiple of 4");
-    static_assert(((TILE + 4) / 4) % 2 == 1, "(TILE+4)/4 must be odd for conflict-free float4 reads");
-    __shared__ __align__(16) float tileA[BLK][LD];
+    static_assert(!VEC || std::is_same<T, float>::value, "float4 loads are fp32 only");
+    constexpr int TILE = 16;            // threads per block side, and k values per step (as in Tier 2)
+    constexpr int R = 4;             // [T3-1] each thread computes R x R outputs
+    constexpr int BLK = TILE * R;      // [T3-1] the block computes BLK x BLK = 64 x 64 outputs
+    constexpr int LD = TILE + 4;      // padded row length: makes the float4 reads in the compute loop conflict-free
+    __shared__ __align__(16) float tileA[BLK][LD];      // [T3-1] 64 rows (T2: 16)
     __shared__ __align__(16) float tileW[BLK][LD];
 
-    const int tx  = threadIdx.x;
-    const int ty  = threadIdx.y;
-    const int tid = ty * TILE + tx;
-    const int Kg  = p.k * p.k * p.C;
-    const int M   = p.B * p.OH * p.OW;
+    const int tx = threadIdx.x;
+    const int ty = threadIdx.y;
+    const int tid = ty * TILE + tx;     // 0..255
+    const int Kg = p.k * p.k * p.C; //width of a patch window
+    const int M = p.B * p.OH * p.OW; //total output pixels in batch
 
-    const int m0 = blockIdx.y * BLK; // first output pixel of this block   (grid.y = pixels)
-    const int n0 = blockIdx.x * BLK; // first output channel of this block (grid.x = channels)
+    const int m0 = blockIdx.y * BLK;    // first output pixel of this block   (grid.y = pixels)
+    const int n0 = blockIdx.x * BLK;    // first output channel of this block (grid.x = channels)
 
-    // which tile row / which k this thread loads
-    const int lr = VEC ? tid / VPR : ty; // first tile row this thread loads
-    const int kb = VEC ? 4 * (tid % VPR) : tx; // first k (inside the TILE-long chunk) this thread loads
+    // ---- which part of the tiles does this thread LOAD? ----
+    // A tile is 64 rows x 16 k, W tile is 64 rows x 16 k. 256 threads, so each thread loads 4 k values of one row, for A and for W.
+    const int kb = 4 * (tid % 4);                                                 // [T3-2] first of this thread's 4 k values
+    const int lr = ((tid >> 3) & 3) + 4 * ((tid >> 2) & 1) + 8 * (tid >> 5);      // [T3-3] this thread's tile row, 0..63
 
-    // ---- row part of the gather, once per load row ----
-    int iy0[PASSES], ix0[PASSES];
-    long long base[PASSES];
-    #pragma unroll
-    for (int i = 0; i < PASSES; ++i) {
-        const int m = m0 + lr + i * LROWS;
-        iy0[i] = -(1 << 29); ix0[i] = 0; base[i] = 0;   // sentinel: always out of bounds
-        if (lr + i * LROWS < BLK && m < M) {
-            const int ox = m % p.OW, t = m / p.OW;
-            const int oy = t % p.OH, b = t / p.OH;
-            iy0[i]  = oy * p.s - p.p;
-            ix0[i]  = ox * p.s - p.p;
-            base[i] = (long long)b * p.H * p.W * p.C;
-        }
+    // ---- row part of the gather: computed once (same as T2, now for tile row lr) ----
+    const int mrow = m0 + lr;
+    int iy0 = -(1 << 29), ix0 = 0;      // sentinel: always out of bounds when mrow >= M
+    long long base = 0;
+    if (mrow < M) {
+        const int ox = mrow % p.OW, t = mrow / p.OW; //ox - x coordinate in output image, t = total widths of OW present in M
+        const int oy = t % p.OH, b = t / p.OH; //oy - y coordinate in output image, b - which batch image
+        iy0 = oy * p.s - p.p; //iy0,ix0 - starting position of a filter for the output (oy,ox), p.s - stride, p.p - padding
+        ix0 = ox * p.s - p.p;
+        base = (long long)b * p.H * p.W * p.C; //base from where image b within the batch starts
     }
 
-    // ---- column part: (kh, kw, ci) of k = kb, advanced by TILE each step ----
-    int ci = kb % p.C;
-    int kw = (kb / p.C) % p.k;
-    int kh = kb / (p.C * p.k);
+    // ---- column part: (kh, kw, ci) for k = kb, advanced by TILE each step (as in T2, but starts at kb instead of tx) ----
+    int ci = kb % p.C; //the position inside the cell's group of C channels, kb - first column accessed by thread(each thread loads 4 adjacent cols 0,4,8,12)
+    int kw = (kb / p.C) % p.k; //which cell along the window row
+    int kh = kb / (p.C * p.k); //which row inside the window. Note: m_row is row within the total output pixels
 
-    float acc[R][R] = {};
+    const int w_row = n0 + lr;          // W tile row loaded by this thread
+
+    float acc[R][R] = {};               // [T3-1] R x R accumulators (T2: one)
 
     for (int k0 = 0; k0 < Kg; k0 += TILE) {
+
+        // ---------------- load the A tile: implicit im2col gather ----------------
+        if constexpr (VEC) {            // [T3-2] one 16-byte load = 4 channels of one input pixel
+            const int iy = iy0 + kh, ix = ix0 + kw;
+            float4 a = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            if (k0 + kb < Kg && (unsigned)iy < (unsigned)p.H && (unsigned)ix < (unsigned)p.W)
+                a = *reinterpret_cast<const float4*>(in + base + ((long long)iy * p.W + ix) * p.C + ci);
+            *reinterpret_cast<float4*>(&tileA[lr][kb]) = a;
+        }
+        else {                        // 4 ordinary loads (the 4 k values may cross pixels), same math as T2
+            float a[4];
+            int c = ci, x = kw, y = kh;
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                const int iy = iy0 + y, ix = ix0 + x;
+                a[e] = 0.0f;
+                if (k0 + kb + e < Kg && (unsigned)iy < (unsigned)p.H && (unsigned)ix < (unsigned)p.W)
+                    a[e] = to_f32(in[base + ((long long)iy * p.W + ix) * p.C + c]);
+                if (++c == p.C) { c = 0; if (++x == p.k) { x = 0; ++y; } }      // next k: same carry as below
+            }
+            *reinterpret_cast<float4*>(&tileA[lr][kb]) = make_float4(a[0], a[1], a[2], a[3]);
+        }
+
+        // ---------------- load the W tile: dense ----------------
         if constexpr (VEC) {
-            // ---- A tile: one float4 (4 consecutive channels of one input pixel) per thread and pass ----
-            #pragma unroll
-            for (int i = 0; i < PASSES; ++i) {
-                const int row = lr + i * LROWS;
-                if (row < BLK) {
-                    float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-                    if constexpr (std::is_same<T, float>::value) {
-                        const int iy = iy0[i] + kh, ix = ix0[i] + kw;
-                        if (k0 + kb < Kg && (unsigned)iy < (unsigned)p.H && (unsigned)ix < (unsigned)p.W)
-                            v = *reinterpret_cast<const float4*>(in + (base[i] + ((long long)iy * p.W + ix) * p.C + ci));
-                    }
-                    *reinterpret_cast<float4*>(&tileA[row][kb]) = v;
-                }
-            }
-            // ---- W tile: one float4 (4 consecutive weights of one filter) per thread and pass ----
-            #pragma unroll
-            for (int i = 0; i < PASSES; ++i) {
-                const int row = lr + i * LROWS;
-                if (row < BLK) {
-                    const int w_row = n0 + row;
-                    float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-                    if constexpr (std::is_same<T, float>::value) {
-                        if (w_row < p.K && k0 + kb < Kg)
-                            v = *reinterpret_cast<const float4*>(w + ((long long)w_row * Kg + k0 + kb));
-                    }
-                    *reinterpret_cast<float4*>(&tileW[row][kb]) = v;
-                }
-            }
-        } else {
-            const bool kValid = (k0 + tx) < Kg;
-            // ---- A tile: each thread loads R values (rows ty, ty+TILE, ty+2*TILE, ...) ----
-            #pragma unroll
-            for (int i = 0; i < R; ++i) {
-                const int iy = iy0[i] + kh, ix = ix0[i] + kw;
-                float a = 0.0f;
-                if (kValid && (unsigned)iy < (unsigned)p.H && (unsigned)ix < (unsigned)p.W)
-                    a = to_f32(in[base[i] + ((long long)iy * p.W + ix) * p.C + ci]);
-                tileA[ty + TILE * i][tx] = a;
-            }
-            // ---- W tile: also R values per thread ----
-            #pragma unroll
-            for (int i = 0; i < R; ++i) {
-                const int w_row = n0 + ty + TILE * i;
-                tileW[ty + TILE * i][tx] = (kValid && w_row < p.K)
-                                    ? to_f32(w[(long long)w_row * Kg + k0 + tx]) : 0.0f;
-            }
+            float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            if (w_row < p.K && k0 + kb < Kg)
+                v = *reinterpret_cast<const float4*>(w + (long long)w_row * Kg + k0 + kb);
+            *reinterpret_cast<float4*>(&tileW[lr][kb]) = v;
+        }
+        else {
+            float v[4];
+#pragma unroll
+            for (int e = 0; e < 4; ++e)
+                v[e] = (w_row < p.K && k0 + kb + e < Kg) ? to_f32(w[(long long)w_row * Kg + k0 + kb + e]) : 0.0f;
+            *reinterpret_cast<float4*>(&tileW[lr][kb]) = make_float4(v[0], v[1], v[2], v[3]);
         }
         __syncthreads();
 
-        #pragma unroll
+        // ---------------- compute ----------------
+#pragma unroll
         for (int kk = 0; kk < TILE; kk += 4) {
-            // read R rows of A and R rows of W once ...
+            // [T3-1] read R rows of A and R rows of W once ...
             float4 a4[R], w4[R];
-            #pragma unroll
+#pragma unroll
             for (int i = 0; i < R; ++i) a4[i] = *reinterpret_cast<const float4*>(&tileA[ty + TILE * i][kk]);
-            #pragma unroll
+#pragma unroll
             for (int j = 0; j < R; ++j) w4[j] = *reinterpret_cast<const float4*>(&tileW[tx + TILE * j][kk]);
             // ... and use every A row with every W row: R*R*4 multiply-adds
-            #pragma unroll
+#pragma unroll
             for (int i = 0; i < R; ++i)
-                #pragma unroll
+#pragma unroll
                 for (int j = 0; j < R; ++j) {
                     acc[i][j] = fmaf(a4[i].x, w4[j].x, acc[i][j]);
                     acc[i][j] = fmaf(a4[i].y, w4[j].y, acc[i][j]);
@@ -395,12 +381,12 @@ conv_igemm_kernel(ConvParams p,
         while (ci >= p.C) { ci -= p.C; if (++kw == p.k) { kw = 0; ++kh; } }
     }
 
-    // ---- fused epilogue: loop over the R x R outputs ----
-    #pragma unroll
+    // ---- fused epilogue: bias + (skip) + (ReLU), for each of the R x R outputs ----
+#pragma unroll
     for (int i = 0; i < R; ++i) {
         const int m = m0 + ty + TILE * i;
         if (m >= M) continue;
-        #pragma unroll
+#pragma unroll
         for (int j = 0; j < R; ++j) {
             const int n = n0 + tx + TILE * j;
             if (n >= p.K) continue;
@@ -416,28 +402,29 @@ conv_igemm_kernel(ConvParams p,
 // ---- host side ----------------------------------------------------------------------------------------------------
 template <typename T, bool VEC>
 static void launch_conv_igemm_impl(const ConvParams& p, const T* in, const T* w, const T* bias, const T* skip, T* out) {
-    constexpr int TILE = 16;
-    constexpr int BLK  = TILE * 4;                                 // 64 x 64 block tile
-    const long long M  = (long long)p.B * p.OH * p.OW;
+    constexpr int BLK = 64;                                        // block tile (see kernel)
+    const long long M = (long long)p.B * p.OH * p.OW;
     dim3 grid((p.K + BLK - 1) / BLK,                               // x: groups of 64 output channels
-              (unsigned)((M + BLK - 1) / BLK));                    // y: groups of 64 output pixels
-    dim3 block(TILE, TILE);                                        // 256 threads
+        (unsigned)((M + BLK - 1) / BLK));                    // y: groups of 64 output pixels
+    dim3 block(16, 16);                                            // 256 threads
     switch (p.epi) {
-      case Epi::None:    conv_igemm_kernel<T, TILE, VEC, Epi::None>   <<<grid, block>>>(p, in, w, bias, skip, out); break;
-      case Epi::Relu:    conv_igemm_kernel<T, TILE, VEC, Epi::Relu>   <<<grid, block>>>(p, in, w, bias, skip, out); break;
-      case Epi::AddRelu: conv_igemm_kernel<T, TILE, VEC, Epi::AddRelu><<<grid, block>>>(p, in, w, bias, skip, out); break;
+    case Epi::None:    conv_igemm_kernel<T, VEC, Epi::None> << <grid, block >> > (p, in, w, bias, skip, out); break;
+    case Epi::Relu:    conv_igemm_kernel<T, VEC, Epi::Relu> << <grid, block >> > (p, in, w, bias, skip, out); break;
+    case Epi::AddRelu: conv_igemm_kernel<T, VEC, Epi::AddRelu> << <grid, block >> > (p, in, w, bias, skip, out); break;
     }
     CUDA_CHECK(cudaGetLastError());
 }
 
-// use the float4 loader when it is legal for this layer (fp32, C % 4 == 0, 16-byte aligned in / w); the stem (C = 3) is not
+// [T3-2] use the float4 loader when it is legal for this layer (fp32, C % 4 == 0, 16-byte aligned in / w); the stem (C = 3) is not
 template <typename T>
 void launch_conv_igemm(const ConvParams& p, const T* in, const T* w, const T* bias, const T* skip, T* out) {
-    const bool vec = std::is_same<T, float>::value && (p.C % 4 == 0)
-                  && ((reinterpret_cast<uintptr_t>(in) & 15) == 0)
-                  && ((reinterpret_cast<uintptr_t>(w)  & 15) == 0);
-    if (vec) launch_conv_igemm_impl<T, true >(p, in, w, bias, skip, out);
-    else     launch_conv_igemm_impl<T, false>(p, in, w, bias, skip, out);
+    if constexpr (std::is_same<T, float>::value) {
+        const bool vec = (p.C % 4 == 0)
+            && ((reinterpret_cast<uintptr_t>(in) & 15) == 0)
+            && ((reinterpret_cast<uintptr_t>(w) & 15) == 0);
+        if (vec) { launch_conv_igemm_impl<T, true>(p, in, w, bias, skip, out); return; }
+    }
+    launch_conv_igemm_impl<T, false>(p, in, w, bias, skip, out);
 }
 
 #endif  // TIER2_IGEMM
